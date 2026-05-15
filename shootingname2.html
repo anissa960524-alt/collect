@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <title>星際防衛者 - 完整版</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; background: #020617; color: white; overflow: hidden; font-family: sans-serif; touch-action: none; }
+        canvas { display: block; position: fixed; top: 0; left: 0; z-index: 0; }
+        .menu { position: absolute; inset: 0; background: rgba(2, 6, 23, 0.9); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 100; }
+        .btn { background: #0ea5e9; padding: 12px 40px; border-radius: 999px; font-weight: bold; cursor: pointer; border: none; color: white; transition: 0.3s; }
+        .btn:hover { background: #38bdf8; transform: scale(1.05); }
+        input { background: #1e293b; border: 1px solid #334155; padding: 10px 20px; border-radius: 8px; color: white; text-align: center; margin-bottom: 20px; outline: none; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer" style="position: relative; z-index: 10; pointer-events: none;">
+        <div class="absolute top-0 left-0 w-full p-6 flex justify-between">
+            <div class="text-4xl font-black italic">SCORE: <span id="score">0</span></div>
+            <div class="text-3xl font-black italic text-red-500">LIVES: <span id="lives">3</span></div>
+        </div>
+    </div>
+
+    <div id="start-menu" class="menu">
+        <h1 class="text-6xl font-black mb-10 italic text-cyan-500">COSMIC DEFENDER</h1>
+        <input type="text" id="player-name" placeholder="輸入駕駛員名稱" value="PILOT_01">
+        <button onclick="startGame()" class="btn">開始戰鬥</button>
+        <div class="mt-10 w-64 text-center">
+            <h3 class="text-xs text-slate-500 font-bold mb-4 uppercase tracking-widest">—— 全球排行榜 ——</h3>
+            <div id="leaderboard" class="text-sm space-y-2 text-slate-300 italic">正在獲取數據...</div>
+        </div>
+    </div>
+
+    <div id="game-over" class="menu hidden">
+        <h1 class="text-6xl font-black text-red-600 mb-4 italic">MISSION FAILED</h1>
+        <p class="text-slate-400 mb-2">最終分數</p>
+        <div id="final-score" class="text-7xl font-bold mb-10">0</div>
+        <button onclick="location.reload()" class="btn">返回基地</button>
+        <p id="upload-status" class="mt-4 text-xs text-cyan-600 animate-pulse">數據同步至雲端中...</p>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const PHP_URL = 'leaderboard.php';
+
+        let gameActive = false;
+        let score = 0, lives = 3, level = 1;
+        let playerName = "";
+
+        // 遊戲物體容器
+        const player = { x: 0, y: 0, size: 40 };
+        let bullets = [];
+        let enemies = [];
+        let enemySpawnTimer = 0;
+
+        // 滑鼠/觸控位置
+        const mouse = { x: 0, y: 0 };
+
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            player.x = canvas.width / 2;
+            player.y = canvas.height - 100;
+        }
+
+        // --- 排行榜數據交互 ---
+        async function fetchLeaderboard() {
+            try {
+                const res = await fetch(`${PHP_URL}?action=get`);
+                const data = await res.json();
+                const container = document.getElementById('leaderboard');
+                if (!data || data.length === 0) container.innerHTML = "尚無戰鬥紀錄";
+                else {
+                    container.innerHTML = data.map((r, i) => `
+                        <div class="flex justify-between border-b border-white/5 py-1">
+                            <span>#${i+1} ${r.player_name}</span>
+                            <span class="text-cyan-400 font-mono">${parseInt(r.score).toLocaleString()}</span>
+                        </div>
+                    `).join('');
+                }
+            } catch (e) { container.innerHTML = "伺服器連線失敗"; }
+        }
+
+        async function uploadScore() {
+            try {
+                const formData = new URLSearchParams();
+                formData.append('action', 'save');
+                formData.append('name', playerName);
+                formData.append('score', score);
+                formData.append('level', level);
+                const res = await fetch(PHP_URL, { method: 'POST', body: formData });
+                const result = await res.json();
+                if (result.status === 'success') {
+                    document.getElementById('upload-status').innerText = "雲端同步成功";
+                    document.getElementById('upload-status').classList.remove('animate-pulse');
+                }
+            } catch (e) { document.getElementById('upload-status').innerText = "上傳失敗"; }
+        }
+
+        // --- 遊戲邏輯 ---
+        function startGame() {
+            playerName = document.getElementById('player-name').value || "PILOT";
+            document.getElementById('start-menu').classList.add('hidden');
+            score = 0; lives = 3; level = 1;
+            bullets = []; enemies = [];
+            gameActive = true;
+            resize();
+            loop();
+        }
+
+        function gameOver() {
+            gameActive = false;
+            document.getElementById('game-over').classList.remove('hidden');
+            document.getElementById('final-score').innerText = score;
+            uploadScore();
+        }
+
+        // 事件監聽
+        window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+        window.addEventListener('mousedown', () => {
+            if (gameActive) bullets.push({ x: player.x, y: player.y - 20, speed: 10 });
+        });
+
+        function loop() {
+            if (!gameActive) return;
+
+            // 1. 清除畫布
+            ctx.fillStyle = '#020617';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 2. 更新玩家位置 (跟隨滑鼠)
+            player.x += (mouse.x - player.x) * 0.15;
+            player.y += (mouse.y - player.y) * 0.15;
+
+            // 3. 繪製玩家 (飛機)
+            ctx.fillStyle = '#22d3ee';
+            ctx.beginPath();
+            ctx.moveTo(player.x, player.y - 25);
+            ctx.lineTo(player.x - 20, player.y + 15);
+            ctx.lineTo(player.x + 20, player.y + 15);
+            ctx.closePath();
+            ctx.fill();
+
+            // 4. 處理子彈
+            bullets.forEach((b, i) => {
+                b.y -= b.speed;
+                ctx.fillStyle = '#fbbf24';
+                ctx.fillRect(b.x - 2, b.y, 4, 10);
+                if (b.y < 0) bullets.splice(i, 1);
+            });
+
+            // 5. 處理敵方 (石頭/隕石)
+            enemySpawnTimer++;
+            if (enemySpawnTimer > 60 - (level * 2)) { // 隨等級變快
+                enemies.push({
+                    x: Math.random() * canvas.width,
+                    y: -50,
+                    size: 30 + Math.random() * 20,
+                    speed: 2 + Math.random() * 3
+                });
+                enemySpawnTimer = 0;
+            }
+
+            enemies.forEach((e, i) => {
+                e.y += e.speed;
+                // 畫石頭
+                ctx.fillStyle = '#475569';
+                ctx.beginPath();
+                ctx.arc(e.x, e.y, e.size / 2, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = 'white';
+                ctx.stroke();
+
+                // 碰撞偵測 (子彈與石頭)
+                bullets.forEach((b, bi) => {
+                    let dist = Math.hypot(b.x - e.x, b.y - e.y);
+                    if (dist < e.size / 2) {
+                        enemies.splice(i, 1);
+                        bullets.splice(bi, 1);
+                        score += 100;
+                        document.getElementById('score').innerText = score;
+                        level = Math.floor(score / 2000) + 1; // 每一段分數升級
+                    }
+                });
+
+                // 碰撞偵測 (飛機與石頭)
+                let distToPlayer = Math.hypot(player.x - e.x, player.y - e.y);
+                if (distToPlayer < (e.size / 2 + 15)) {
+                    enemies.splice(i, 1);
+                    lives--;
+                    document.getElementById('lives').innerText = lives;
+                    if (lives <= 0) gameOver();
+                }
+
+                if (e.y > canvas.height + 50) enemies.splice(i, 1);
+            });
+
+            requestAnimationFrame(loop);
+        }
+
+        window.onload = () => {
+            resize();
+            fetchLeaderboard();
+        };
+        window.onresize = resize;
+    </script>
+</body>
+</html>
